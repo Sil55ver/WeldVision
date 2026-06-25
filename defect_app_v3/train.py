@@ -1,0 +1,221 @@
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import datetime
+from pathlib import Path
+
+import torch
+from torch import nn
+from torch.optim import AdamW
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from defect_app.utils import ensure_parent
+from defect_app_v2.models import create_defect_classifier
+from defect_app_v2.utils import classification_metrics
+from .datasets import build_mask_guided_datasets, build_roboflow_multiclass_datasets, estimate_classifier_class_weights
+from .settings import build_v3_config
+
+
+def train_v3_classifier(args: argparse.Namespace) -> None:
+    config = build_v3_config(
+        args.project_root,
+        image_size=args.image_size,
+        classifier_image_size=args.classifier_image_size,
+        classifier_backbone=args.classifier_backbone,
+    )
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    run_name = args.run_name or datetime.now().strftime("v3_cls_%Y%m%d_%H%M%S")
+    experiment_dir = config.checkpoints_dir / "v3_experiments" / run_name
+    metrics_path = experiment_dir / "metrics.json"
+    best_checkpoint_path = experiment_dir / "best.pt"
+    train_dataset, val_dataset = build_mask_guided_datasets(config, validation_split=args.validation_split, seed=args.seed)
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
+    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
+
+    model = create_defect_classifier(len(config.class_names), backbone=config.classifier_backbone).to(device)
+    if args.init_from:
+        _load_classifier_weights(model, args.init_from)
+        print(f"V3 Cls initialized from: {args.init_from}")
+    optimizer = AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
+    class_weights = estimate_classifier_class_weights(train_dataset, len(config.class_names)).to(device)
+    ce_loss = nn.CrossEntropyLoss(weight=class_weights)
+    best_acc = 0.0
+    ensure_parent(config.cls_checkpoint_path)
+    ensure_parent(best_checkpoint_path)
+    history: list[dict[str, float | int]] = []
+    print(f"V3 Cls run: {run_name}")
+    print(f"V3 Cls experiment dir: {experiment_dir}")
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        for batch in tqdm(train_loader, desc=f"V3 Cls epoch {epoch}/{args.epochs}", leave=False):
+            pixels = batch["pixel_values"].to(device)
+            labels = batch["labels"].to(device)
+            logits = model(pixels)
+            loss = ce_loss(logits, labels)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+
+        metrics = evaluate_classifier(model, val_loader, device, config.class_names)
+        if metrics["accuracy"] > best_acc:
+            best_acc = metrics["accuracy"]
+            torch.save(model.state_dict(), config.cls_checkpoint_path)
+            torch.save(model.state_dict(), best_checkpoint_path)
+        history.append({"epoch": epoch, "accuracy": metrics["accuracy"], "best_accuracy": best_acc, "per_class": metrics["per_class"], "confusion": metrics["confusion"]})
+        metrics_path.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
+        per_class_text = " | ".join(f"{name}={value:.4f}" for name, value in metrics["per_class"].items())
+        print(f"V3 Cls epoch {epoch}: accuracy={metrics['accuracy']:.4f}, best_accuracy={best_acc:.4f}")
+        print(f"V3 Cls per-class: {per_class_text}")
+
+
+def pretrain_v3_visual(args: argparse.Namespace) -> None:
+    config = build_v3_config(
+        args.project_root,
+        image_size=args.image_size,
+        classifier_image_size=args.classifier_image_size,
+        classifier_backbone=args.classifier_backbone,
+    )
+    class_mapping = parse_visual_mapping(args.visual_map)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    run_name = args.run_name or datetime.now().strftime("v3_visual_%Y%m%d_%H%M%S")
+    experiment_dir = config.checkpoints_dir / "v3_experiments" / run_name
+    metrics_path = experiment_dir / "metrics.json"
+    best_checkpoint_path = experiment_dir / "best.pt"
+    train_dataset, val_dataset = build_roboflow_multiclass_datasets(
+        args.dataset_root,
+        class_mapping,
+        config,
+        seed=args.seed,
+        validation_split=args.validation_split,
+    )
+    if len(train_dataset) == 0 or len(val_dataset) == 0:
+        raise FileNotFoundError(f"No visual classification samples found under {args.dataset_root}")
+    train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True, num_workers=0)
+    val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=0)
+
+    model = create_defect_classifier(len(config.class_names), backbone=config.classifier_backbone).to(device)
+    optimizer = AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
+    class_weights = estimate_classifier_class_weights(train_dataset, len(config.class_names)).to(device)
+    ce_loss = nn.CrossEntropyLoss(weight=class_weights)
+    best_acc = 0.0
+    ensure_parent(best_checkpoint_path)
+    history: list[dict[str, float | int]] = []
+    print(f"V3 Visual run: {run_name}")
+    print(f"V3 Visual experiment dir: {experiment_dir}")
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        for batch in tqdm(train_loader, desc=f"V3 Visual epoch {epoch}/{args.epochs}", leave=False):
+            pixels = batch["pixel_values"].to(device)
+            labels = batch["labels"].to(device)
+            logits = model(pixels)
+            loss = ce_loss(logits, labels)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            optimizer.step()
+
+        metrics = evaluate_classifier(model, val_loader, device, config.class_names)
+        if metrics["accuracy"] > best_acc:
+            best_acc = metrics["accuracy"]
+            torch.save(model.state_dict(), best_checkpoint_path)
+        history.append({"epoch": epoch, "accuracy": metrics["accuracy"], "best_accuracy": best_acc, "per_class": metrics["per_class"], "confusion": metrics["confusion"]})
+        metrics_path.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
+        print(f"V3 Visual epoch {epoch}: accuracy={metrics['accuracy']:.4f}, best_accuracy={best_acc:.4f}")
+    print(f"V3 Visual best checkpoint: {best_checkpoint_path}")
+
+
+def evaluate_classifier(model: torch.nn.Module, loader: DataLoader, device: torch.device, class_names: list[str]) -> dict[str, float | dict[str, float]]:
+    model.eval()
+    scores = []
+    per_class_total = {name: 0.0 for name in class_names}
+    per_class_count = {name: 0 for name in class_names}
+    confusion = torch.zeros((len(class_names), len(class_names)), dtype=torch.int64)
+    with torch.inference_mode():
+        for batch in loader:
+            pixels = batch["pixel_values"].to(device)
+            labels = batch["labels"].to(device)
+            logits = model(pixels)
+            metrics = classification_metrics(logits, labels, class_names)
+            scores.append(metrics["accuracy"])
+            for name, value in metrics["per_class"].items():
+                per_class_total[name] += value
+                per_class_count[name] += 1
+            confusion += torch.from_numpy(metrics["confusion"])
+    return {
+        "accuracy": sum(scores) / max(len(scores), 1),
+        "per_class": {
+            name: per_class_total[name] / max(per_class_count[name], 1)
+            for name in class_names
+            if per_class_count[name] > 0
+        },
+        "confusion": confusion.tolist(),
+    }
+
+
+def parse_visual_mapping(items: list[str]) -> dict[str, int]:
+    mapping: dict[str, int] = {}
+    for item in items:
+        if ":" not in item:
+            raise ValueError(f"Invalid visual mapping '{item}'. Expected format NAME:INDEX")
+        source, target = item.split(":", 1)
+        mapping[source.strip().lower()] = int(target.strip())
+    return mapping
+
+
+def _load_classifier_weights(model: torch.nn.Module, checkpoint_path: Path) -> None:
+    state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    model_state = model.state_dict()
+    compatible = {
+        key: value
+        for key, value in state_dict.items()
+        if key in model_state and tuple(value.shape) == tuple(model_state[key].shape)
+    }
+    model_state.update(compatible)
+    model.load_state_dict(model_state, strict=False)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Train V3 mask-guided classifier")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    classify_sub = subparsers.add_parser("classify")
+    classify_sub.add_argument("--project-root", type=Path, default=Path.cwd())
+    classify_sub.add_argument("--epochs", type=int, default=30)
+    classify_sub.add_argument("--image-size", type=int, default=512)
+    classify_sub.add_argument("--classifier-image-size", type=int, default=224)
+    classify_sub.add_argument("--classifier-backbone", type=str, default="resnet18")
+    classify_sub.add_argument("--batch-size", type=int, default=16)
+    classify_sub.add_argument("--learning-rate", type=float, default=1e-4)
+    classify_sub.add_argument("--weight-decay", type=float, default=1e-4)
+    classify_sub.add_argument("--validation-split", type=float, default=0.15)
+    classify_sub.add_argument("--seed", type=int, default=42)
+    classify_sub.add_argument("--run-name", type=str)
+    classify_sub.add_argument("--init-from", type=Path, default=None)
+
+    visual_sub = subparsers.add_parser("pretrain-visual")
+    visual_sub.add_argument("--project-root", type=Path, default=Path.cwd())
+    visual_sub.add_argument("--dataset-root", type=Path, required=True)
+    visual_sub.add_argument("--epochs", type=int, default=20)
+    visual_sub.add_argument("--image-size", type=int, default=512)
+    visual_sub.add_argument("--classifier-image-size", type=int, default=224)
+    visual_sub.add_argument("--classifier-backbone", type=str, default="resnet18")
+    visual_sub.add_argument("--batch-size", type=int, default=32)
+    visual_sub.add_argument("--learning-rate", type=float, default=1e-4)
+    visual_sub.add_argument("--weight-decay", type=float, default=1e-4)
+    visual_sub.add_argument("--validation-split", type=float, default=0.15)
+    visual_sub.add_argument("--seed", type=int, default=42)
+    visual_sub.add_argument("--run-name", type=str)
+    visual_sub.add_argument("--visual-map", nargs="+", default=["porosity:0", "Non-fusion defect:1", "crack:2"])
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    if args.command == "classify":
+        train_v3_classifier(args)
+    else:
+        pretrain_v3_visual(args)
+

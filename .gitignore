@@ -1,0 +1,46 @@
+# Documentation requested out of repository
+*.md
+
+# Python caches and environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Build outputs
+build/
+dist/
+*.spec.bak
+
+# Large datasets and generated artifacts
+artifacts/
+progress_saves/
+Dataset_partitioned/
+GDXray/
+images_bbox_mask/
+TIG Stainless Steel 304 Dataset/
+welding_defect_final0/
+Welds/
+__MACOSX/
+
+# Model checkpoints and archives
+checkpoints/
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.zip
+*.rar
+*.7z
+
+# Logs and temporary files
+*.log
+cls_error_log.txt
+Untitled-1.py
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
